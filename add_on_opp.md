@@ -1,9 +1,41 @@
 # Add-on: opportunities for small, proven, fast systems work
 
-> Companion to [ANALYSIS.md](ANALYSIS.md). Written 2026-12-01 after a long search across systems and open source.
-> Goal: find work that is **hot** (high interest right now), measurably faster, correctness-critical, small enough to prove correct, and practical to get merged.
+> Companion to [ANALYSIS.md](ANALYSIS.md). Updated 2026-12-01 after a much deeper search (gap analyses of today's leaders, two bug-news sweeps of 2024-2026 incidents, and independent reviews).
 
-## TL;DR
+## Final pick (updated)
+**A purpose-built microVM engine for RL environments and AI-agent sandboxes, with a small proven core.**
+
+- **Demand is proven:** Kimi K3's RL used 51.2M sandboxes ([report](https://github.com/MoonshotAI/Kimi-K3)); DeepSeek's DSec runs 380k concurrent sandboxes and needs more than 5,000 creates per second ([arXiv 2609.22978](https://arxiv.org/abs/2609.22978)).
+- **The VM monitor is not the bottleneck.** The leaders lose time in host plumbing and memory handling:
+
+| Shortfall | Number today | Source |
+|---|---|---|
+| Host namespace lock under concurrency | 100 ms -> 1,063 ms at 100 concurrent creates | [E2B runtime #3012](https://github.com/e2b-dev/runtime/issues/3012) |
+| udev storms on network setup | pause 0.94 -> 1.6 s, resume 0.66 -> 1.5 s | [AgentENV #312](https://github.com/kvcache-ai/AgentENV/issues/312) |
+| Create rate decays as a node ages | ~460 -> ~200 per second | [AgentENV #260](https://github.com/kvcache-ai/AgentENV/issues/260) |
+| Pausing 30 VMs at once | p95 4.0 s vs 0.26 s for one | [AgentENV #506](https://github.com/kvcache-ai/AgentENV/issues/506) |
+| Fork copies changed memory up front | 382 ms + 0.67 ms per changed MiB | [Gensee](https://gensee.ai/blogs/inside-agentenv-dirty-memory-microvm-fork.html) |
+| Memory per sandbox | 800 microVMs vs 3,200 containers per node | DSec |
+| Correctness bugs | stale page cache served as guest memory; fork memory and disk from different instants; no entropy reseed; writes never flushed | AgentENV [#302](https://github.com/kvcache-ai/AgentENV/issues/302), [#557](https://github.com/kvcache-ai/AgentENV/issues/557), [#33](https://github.com/kvcache-ai/AgentENV/issues/33), [#495](https://github.com/kvcache-ai/AgentENV/issues/495) |
+| Containers instead of VMs | kernel panics and XFS corruption | DSec, Kimi K3 |
+
+- **Across 70+ incidents from 2024-2026, the most common failure is reusing a shared resource (pages, buffers, caches, the host page cache) without an owner tag.** The engine's core guarantee targets exactly that.
+
+**What to build (sizes are estimates):**
+1. **Memory engine (~5-10k lines):** fork that shares page tables instead of copying memory; pause that saves only what changed; read-only template pages shared across VMs; memory reclaimed while VMs run.
+2. **Host plumbing (~3-5k lines):** pre-built network/cgroup slots or no host namespaces at all; no udev; disks served inside the VM monitor, so the host never mounts guest filesystems.
+3. **Proven core (~3-6k lines):** a page is never writable by two tenants and is zeroed before reuse; a fork's memory, disk and devices come from one instant with fresh randomness; host resources are bounded; flushes are honored; a hostile guest cannot crash the host through virtio.
+
+**Targets per node:** at least 500 creates per second with a flat p99 of 100 ms; fork in 50 ms plus 0.05 ms per changed MiB; a pause cohort within 1.5x of a single pause; 10 MiB or less of private memory per idle VM; 3,200+ VMs per node (container density with VM isolation).
+
+**Who adopts:** AgentENV (its open issues map directly onto this), and through its E2B-compatible API, RL frameworks such as verl and SkyRL. **Main risk:** teams fix narrow bugs quickly, so the engine must be about 10x better on fork, pause and idle memory at the same time.
+
+**Runner-ups:**
+- **Bitwise-identical logprobs between RL rollout and training engines.** The harm is measured (AIME24 2.2% without it vs 36.7% with it on one MoE model, [Unimatch](https://arxiv.org/abs/2611.37869)), but leaders are closing the gap fast; only the FP8/FP4 + different-parallelism + Blackwell/AMD + verified slice is open.
+- **Verified content-addressed model-weight downloads.** Hugging Face's Xet downloader reported success with the right size but wrong bytes for about 9% of files at 24 workers ([xet-core #604](https://github.com/huggingface/xet-core/issues/604)).
+
+## Earlier findings
+## TL;DR (earlier version)
 - **No single project meets every goal at once.** Big speedups usually get shipped without proofs; maintainers wait for a proof mainly when the win is small, ARM-only, or spread across many tiny changes.
 - **Best plan: two tracks together.**
   - **A. Check multi-threaded Python's (free-threaded CPython) thread-safety code on ARM chips** (correctness first, speedup as a bonus).
