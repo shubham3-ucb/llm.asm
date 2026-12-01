@@ -20,6 +20,24 @@
 - **Proof:** a TLA+ model of the protocol, and Verus proofs of the implementation; transport behavior after errors is stated as an explicit assumption.
 - **How it ships:** as Mooncake's open RFC "Fenced Transfer Sessions" ([#5182](https://github.com/kvcache-ai/Mooncake/issues/5182), sized at about 2,100 lines), then vLLM's block-generation RFC ([#62810](https://github.com/vllm-project/vllm/issues/62810)). Target integrity overhead at most 1% (Cloudflare's tag prototype cost under 1%).
 
+## Idea bank: the strongest evidence-backed targets
+| # | Idea (small core) | Target use case | Performance (evidence) | Guarantee (evidence) | Size |
+|---|---|---|---|---|---|
+| 1 | **Proven KV-transfer session core** | disaggregated LLM serving (prefill -> decode) | 14-68% lower time-to-first-token from layer overlap; small pages 2-14% -> 90%+ of link peak | Cloudflare leaked 155 users' data; SGLang freed slots mid-transfer; ~40 silent bugs | ~2-5k lines |
+| 2 | **Proven layered snapshot engine (LSMT)** | RL rollouts and agent sandboxes (AgentENV ran Kimi K3's 51M sandboxes) | pause writes ~1x RAM today; incremental layers could write 5-100x less; near-O(1) fork | open bugs: failed pause deletes a live layer (#391); unchecked metadata (#97) | ~4k lines |
+| 3 | **MicroVM sandbox memory engine** | RL and agent platforms at scale (DeepSeek 380k concurrent) | fork 382 ms + 0.67 ms/MiB -> <=50 ms; ~4x density (800 VMs vs 3,200 containers per node) | page ownership (stale pages served as guest memory, #302); fork atomicity (#557) | ~5-10k lines |
+| 4 | **RL rollout-trainer bitwise alignment (FP8, different parallelism)** | RL post-training | removes 1.10-1.47x correction overhead | AIME24 2.2% without vs 36.7% with exact match (one MoE model) | small kernels; high scoop risk |
+| 5 | **Free-threaded CPython ARM ordering checker** | Python on Graviton and Apple Silicon | up to 16% on contended refcounts (ARM) | real ARM ordering bug reproduced every ~30 s (gh-162398) | ~1-1.5k protocol lines |
+| 6 | **glibc strtod fast path, proven exact** | data tools (awk, perl, Postgres float input) | 3.7x per call; 1.3-1.45x end to end (measured) | exact in every rounding mode | ~1k lines |
+| 7 | **Verified weight fetch-and-cache** | model distribution (HF Hub, cluster cold start) | parallel, deduplicated, resumable downloads | HF Xet returned wrong bytes for ~9% of files at 24 workers | small |
+| 8 | **Atomic tiered checkpoint commit** | large-scale training | +6.59% goodput from in-memory tiers (Google) | PyTorch can silently load a mix of two saves (#204632) | small |
+| 9 | **Canonical cache key across serving tiers** | prefix caching with offload (LMCache, Mooncake) | keeps cache hits that cut agent cost 41-80% | 10+ missing-key bugs in 5 months; CVEs; "mango" answered "apple" | small |
+| 10 | **Verified CubeVS (eBPF sandbox network)** | agent sandbox isolation and egress | policy updates in microseconds with flat maps | pooled TAP reuse leaked the next sandbox's traffic | ~3-5k lines (exists; prove it) |
+| 11 | **Executable tool-call format specs + conformance oracle** | tool-calling accuracy across providers | (correctness only) | vendor accuracy 76-87% vs 100%; ~58 of 84 recent vLLM tool bugs silent | small |
+| 12 | **COBOL decimal-semantics gate** | mainframe migration vendors | unlocks migrations (cost) | tests caught 0 of the planted rounding defects | small |
+
+**Quick wins (days, not projects):** veRL's default code scorer accepts 3 reward hacks; possible identical Python random state across E2B sandboxes after snapshot restore (untested).
+
 ## Previous pick: microVM sandbox engine
 **A purpose-built microVM engine for RL environments and AI-agent sandboxes, with a small proven core.**
 
