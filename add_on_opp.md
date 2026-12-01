@@ -2,7 +2,25 @@
 
 > Companion to [ANALYSIS.md](ANALYSIS.md). Updated 2026-12-01 after a much deeper search (gap analyses of today's leaders, two bug-news sweeps of 2024-2026 incidents, and independent reviews).
 
-## Final pick (updated)
+## Final pick (latest)
+**A small, proven KV-transfer session core for disaggregated LLM serving** (the piece that moves the KV cache from prefill nodes to decode nodes).
+
+- **Correctness incidents:** Cloudflare returned 155 responses containing other users' data (Aug 27 to Sep 9, 2026): prefill sent 1 page and signalled "complete", decode read all 8 reserved pages ([Cloudflare](https://blog.cloudflare.com/kv-cache-exposure-remediation/)). SGLang freed slots while RDMA writes were still landing, silently, in default configs from v0.4 to v0.5.21. About 56 more bugs across vLLM, SGLang, NIXL, Mooncake and LMCache (incomplete data accepted, reuse while in flight, wrong identity); about 40 gave silent wrong output and about 49 are still open.
+- **Performance headroom:**
+
+| Situation | Today | Achievable |
+|---|---|---|
+| Layer-by-layer overlap | missing in main vLLM/SGLang connectors; an SGLang PR measured 61% / 68% / 14% lower time-to-first-token at 1K / 4K / 16K tokens, closed unmerged | hide transfer behind compute |
+| Small KV pages | 1.8-13.6% of link peak; 96k small descriptors take 108.7 ms vs 36.4 ms coalesced | 90%+ of peak |
+| Completion check | 9-25 ms (polled per engine step) vs 1.7-3.5 ms (polled every 1 ms) | about 2 ms |
+| One stuck peer | blocks healthy peers for 60-180 s | per-peer isolation |
+| Healthy big-block RDMA | about 2% of time-to-first-token | (little to gain) |
+
+- **What to build (~2-5k lines):** every KV page tagged (block, generation, request) and checked on write completion and on every read; a transfer counts as complete only when all reserved pages arrived; a page is freed only after a positive "no writes left" signal (fencing, not timers); per-peer isolation; plus descriptor coalescing, layer overlap and fast completion notification.
+- **Proof:** a TLA+ model of the protocol, and Verus proofs of the implementation; transport behavior after errors is stated as an explicit assumption.
+- **How it ships:** as Mooncake's open RFC "Fenced Transfer Sessions" ([#5182](https://github.com/kvcache-ai/Mooncake/issues/5182), sized at about 2,100 lines), then vLLM's block-generation RFC ([#62810](https://github.com/vllm-project/vllm/issues/62810)). Target integrity overhead at most 1% (Cloudflare's tag prototype cost under 1%).
+
+## Previous pick: microVM sandbox engine
 **A purpose-built microVM engine for RL environments and AI-agent sandboxes, with a small proven core.**
 
 - **Demand is proven:** Kimi K3's RL used 51.2M sandboxes ([report](https://github.com/MoonshotAI/Kimi-K3)); DeepSeek's DSec runs 380k concurrent sandboxes and needs more than 5,000 creates per second ([arXiv 2609.22978](https://arxiv.org/abs/2609.22978)).
