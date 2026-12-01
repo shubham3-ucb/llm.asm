@@ -2,41 +2,73 @@
 
 > Companion to [ANALYSIS.md](ANALYSIS.md). Updated 2026-12-01 after a much deeper search (gap analyses of today's leaders, two bug-news sweeps of 2024-2026 incidents, and independent reviews).
 
-## Final pick (latest)
-**A small, proven KV-transfer session core for disaggregated LLM serving** (the piece that moves the KV cache from prefill nodes to decode nodes).
+## TL;DR
+- **Final pick: a small, proven KV-transfer session core for disaggregated LLM serving.** It targets real cross-user leaks (Cloudflare: 155 responses with other users' data) and measured speed gaps (61% and 68% lower time-to-first-token from layer overlap at 1K and 4K tokens; small transfers at 1.8-13.6% of link peak). Mooncake and vLLM have open RFCs asking for it.
+- **Runner-up: a proven speculative-decoding acceptance sampler.** Its spec is one theorem, and vLLM and SGLang have open silent bugs that break it.
+- Both are features that vLLM and SGLang already ship (TensorRT-LLM also ships speculative decoding).
 
-- **Correctness incidents:** Cloudflare returned 155 responses containing other users' data (Aug 27 to Sep 9, 2026): prefill sent 1 page and signalled "complete", decode read all 8 reserved pages ([Cloudflare](https://blog.cloudflare.com/kv-cache-exposure-remediation/)). SGLang freed slots while RDMA writes were still landing, silently, in default configs from v0.4 to v0.5.21. About 56 more bugs across vLLM, SGLang, NIXL, Mooncake and LMCache (incomplete data accepted, reuse while in flight, wrong identity); about 40 gave silent wrong output and about 49 are still open.
-- **Performance headroom:**
+## Final pick
+**A small, proven KV-transfer session core for disaggregated LLM serving.** In disaggregated serving, "prefill" nodes process the prompt and send their saved attention state (the KV cache) to "decode" nodes that generate tokens. Three independent model reviews and our evidence put this at or near the top.
 
-| Situation | Today | Achievable |
+**Why it is the future:** disaggregated serving is going mainstream. vLLM ships NIXL, Mooncake and LMCache connectors; SGLang uses Mooncake, NIXL and MORI; llm-d tests vLLM with NIXL in CI; Cloudflare runs SGLang with Mooncake in production.
+
+**Why (facts, with sources)**
+- **Cross-user leak:** Cloudflare returned 155 responses containing other users' data (Aug 27 to Sep 9, 2026). Prefill sent 1 page and signalled "complete"; decode read all 8 reserved pages. The same bug had been filed two months earlier ([Cloudflare](https://blog.cloudflare.com/kv-cache-exposure-remediation/), [sglang#30233](https://github.com/sgl-project/sglang/issues/30233)).
+- **Silent reuse:** In default configurations from v0.4 to v0.5.21, SGLang freed memory slots while direct network transfers (RDMA writes) were still arriving.
+- **Bug census (ours):** 56 more bugs across vLLM, SGLang, NIXL, Mooncake and LMCache: 16 accepted incomplete data, 19 reused memory still in flight, 7 used the wrong identity. About 40 gave silent wrong output; about 49 are open.
+- **No proofs today:** we found no formal-verification code (TLA+, Kani or Verus) in NIXL, Mooncake or LMCache.
+- **Measured speed gaps:**
+  - Sending each layer as soon as it is ready (layer-by-layer overlap) is missing in vLLM's NIXL and Mooncake connectors and in SGLang's main branch. An SGLang pull request for it measured 61%, 68% and 14% lower time-to-first-token at 1K, 4K and 16K tokens, and was closed without being merged.
+  - Small transfers use only 1.8-13.6% of peak network bandwidth ([KVDirect](https://arxiv.org/abs/2501.14743)). In one vLLM case, 96k small transfer descriptors took 108.7 ms versus 36.4 ms when combined ([vllm#63006](https://github.com/vllm-project/vllm/issues/63006)).
+  - Polling for completion once per engine step costs 9-25 ms versus 1.7-3.5 ms when polled every 1 ms ([vllm#61638](https://github.com/vllm-project/vllm/issues/61638)).
+  - On a healthy RDMA path with large blocks, transfer is about 2% of time-to-first-token (same vLLM issue).
+- **Upstream projects already ask for it:** Mooncake's open design proposal (RFC) "Fenced Transfer Sessions" ([#5182](https://github.com/kvcache-ai/Mooncake/issues/5182), which the RFC itself sizes at about 2,100 lines) and vLLM's block-generation RFC ([#62810](https://github.com/vllm-project/vllm/issues/62810)). Cloudflare's page-tag prototype cost under 1% throughput.
+
+**What to build**
+- Every KV page carries a (block, generation, request) tag, checked when a write completes and on every read.
+- A transfer counts as complete only when every reserved page has arrived.
+- A page is freed only after a positive "no writes left" signal (fencing, not timers).
+- Each peer is isolated, so one stuck peer cannot stall the others.
+- In the same core: coalesced transfers, layer-by-layer overlap, fast completion notification.
+- **Proof:** a TLA+ model of the protocol, plus Verus proofs of the implementation. What the network card does after an error is written down as an explicit assumption.
+- **Design idea (not yet tested):** build the ownership logic as one reusable, generation-tagged slot pool with fencing, proven once, so it can later be applied to similar components.
+
+## Runner-up: speculative-decoding acceptance sampler
+- **What it is:** the small component in speculative decoding that decides which proposed draft tokens to keep. Its specification is one theorem: the output follows the target model's exact probability distribution.
+- **Why it is the future:** speculative decoding is built into vLLM, SGLang and TensorRT-LLM, and EAGLE-3 reports up to 6.5x lower latency ([arXiv 2503.01840](https://arxiv.org/abs/2503.01840)).
+- **Silent bugs:**
+  - When output was constrained by a grammar, rejected drafts were resampled the wrong way and the answer distribution shifted (chi-square p = 1.4e-9) ([vllm#60451](https://github.com/vllm-project/vllm/issues/60451)).
+  - Random draws were reused across rounds ([vllm#61114](https://github.com/vllm-project/vllm/issues/61114)).
+  - Token 0 comes out with probability 0.538 instead of 0.0485 (open) ([sglang#43725](https://github.com/sgl-project/sglang/issues/43725)).
+  - `min_tokens` changes greedy output (open) ([vllm#61115](https://github.com/vllm-project/vllm/issues/61115)).
+- **Speed:** one sampler bug halved decode speed ([sglang#42568](https://github.com/sgl-project/sglang/issues/42568)).
+- **Size and demand:** the current sampler files are about 52 KB (vLLM) and 39 KB (SGLang); two vLLM RFCs ask for this check ([#62818](https://github.com/vllm-project/vllm/issues/62818), [#70780](https://github.com/vllm-project/vllm/issues/70780)).
+
+## Other strong targets (all evidence-backed)
+| Idea | Use case | Evidence |
 |---|---|---|
-| Layer-by-layer overlap | missing in main vLLM/SGLang connectors; an SGLang PR measured 61% / 68% / 14% lower time-to-first-token at 1K / 4K / 16K tokens, closed unmerged | hide transfer behind compute |
-| Small KV pages | 1.8-13.6% of link peak; 96k small descriptors take 108.7 ms vs 36.4 ms coalesced | 90%+ of peak |
-| Completion check | 9-25 ms (polled per engine step) vs 1.7-3.5 ms (polled every 1 ms) | about 2 ms |
-| One stuck peer | blocks healthy peers for 60-180 s | per-peer isolation |
-| Healthy big-block RDMA | about 2% of time-to-first-token | (little to gain) |
+| Layered snapshot engine (LSMT, overlaybd) | RL and agent sandboxes | AgentENV open bugs: failed pause deletes a live layer ([#391](https://github.com/kvcache-ai/AgentENV/issues/391)); malformed index trusted ([#97](https://github.com/kvcache-ai/AgentENV/issues/97)); pause writes about 1x guest RAM ([#506](https://github.com/kvcache-ai/AgentENV/issues/506)) |
+| MicroVM sandbox memory engine | RL and agent platforms | fork costs 382 ms + 0.67 ms per changed MiB (Gensee); 800 microVMs vs 3,200 containers per node (DeepSeek DSec) |
+| CPython free-threading ARM ordering checker | Python on ARM | a pull request relaxing memory ordering measured up to 16% on ARM and was closed with "I can't prove this is safe" ([#156135](https://github.com/python/cpython/pull/156135)); a real ARM memory-ordering bug ([gh-162398](https://github.com/python/cpython/issues/162398)) |
+| glibc `strtod` (text-to-number) fast path | data tools | measured 3.7x per call, 1.3-1.45x end to end in gawk and perl |
+| Verified model-weight download cache | model distribution | HF Xet reported success with wrong bytes for about 9% of files at 24 workers ([xet-core#604](https://github.com/huggingface/xet-core/issues/604)) |
+| Atomic checkpoint commit | training | PyTorch can silently load a mix of two saves (pytorch#204632) |
+| Canonical cache key across tiers | prefix caching | 10+ missing-key bugs in 5 months (vLLM RFC #53194) |
+| Verified CubeVS (eBPF sandbox network) | sandbox isolation | a pooled network device leaked the next sandbox's traffic (CubeSandbox #1924) |
+| Tool-call format specs and tests | tool-calling accuracy | vendor accuracy 76-87% vs 100% ([K2-Vendor-Verifier](https://github.com/MoonshotAI/K2-Vendor-Verifier)) |
+| COBOL decimal-semantics checker | mainframe migration | a test gate caught 0 of the planted rounding defects ([arXiv 2610.27272](https://arxiv.org/abs/2610.27272)) |
 
-- **What to build (~2-5k lines):** every KV page tagged (block, generation, request) and checked on write completion and on every read; a transfer counts as complete only when all reserved pages arrived; a page is freed only after a positive "no writes left" signal (fencing, not timers); per-peer isolation; plus descriptor coalescing, layer overlap and fast completion notification.
-- **Proof:** a TLA+ model of the protocol, and Verus proofs of the implementation; transport behavior after errors is stated as an explicit assumption.
-- **How it ships:** as Mooncake's open RFC "Fenced Transfer Sessions" ([#5182](https://github.com/kvcache-ai/Mooncake/issues/5182), sized at about 2,100 lines), then vLLM's block-generation RFC ([#62810](https://github.com/vllm-project/vllm/issues/62810)). Target integrity overhead at most 1% (Cloudflare's tag prototype cost under 1%).
+## Checked and dropped
+- **RL weight sync:** fast transfer is already handled by several systems (Moonshot checkpoint-engine, SGLang RDMA P2P, TensorHub, NCCL M2N). Of 99 weight-sync bugs we found, 42 are the torn-update or version kind a small core could address; the largest group (35) is stale per-model derived state outside such a core. The model reviews ranked it high; our evidence does not.
+- **GPU caching allocator:** in the bugs we reviewed, most silent corruption came from callers missing a stream sync (for example vLLM #62555), and maintainers rejected use tracking in the allocator (PyTorch RFC #181191).
+- **Vector-index deletes:** the bugs we found were ordering and recall problems (for example Qdrant #10547, Weaviate #13686), which a small proof cannot cover.
 
-## Idea bank: the strongest evidence-backed targets
-| # | Idea (small core) | Target use case | Performance (evidence) | Guarantee (evidence) | Size |
-|---|---|---|---|---|---|
-| 1 | **Proven KV-transfer session core** | disaggregated LLM serving (prefill -> decode) | 14-68% lower time-to-first-token from layer overlap; small pages 2-14% -> 90%+ of link peak | Cloudflare leaked 155 users' data; SGLang freed slots mid-transfer; ~40 silent bugs | ~2-5k lines |
-| 2 | **Proven layered snapshot engine (LSMT)** | RL rollouts and agent sandboxes (AgentENV ran Kimi K3's 51M sandboxes) | pause writes ~1x RAM today; incremental layers could write 5-100x less; near-O(1) fork | open bugs: failed pause deletes a live layer (#391); unchecked metadata (#97) | ~4k lines |
-| 3 | **MicroVM sandbox memory engine** | RL and agent platforms at scale (DeepSeek 380k concurrent) | fork 382 ms + 0.67 ms/MiB -> <=50 ms; ~4x density (800 VMs vs 3,200 containers per node) | page ownership (stale pages served as guest memory, #302); fork atomicity (#557) | ~5-10k lines |
-| 4 | **RL rollout-trainer bitwise alignment (FP8, different parallelism)** | RL post-training | removes 1.10-1.47x correction overhead | AIME24 2.2% without vs 36.7% with exact match (one MoE model) | small kernels; high scoop risk |
-| 5 | **Free-threaded CPython ARM ordering checker** | Python on Graviton and Apple Silicon | up to 16% on contended refcounts (ARM) | real ARM ordering bug reproduced every ~30 s (gh-162398) | ~1-1.5k protocol lines |
-| 6 | **glibc strtod fast path, proven exact** | data tools (awk, perl, Postgres float input) | 3.7x per call; 1.3-1.45x end to end (measured) | exact in every rounding mode | ~1k lines |
-| 7 | **Verified weight fetch-and-cache** | model distribution (HF Hub, cluster cold start) | parallel, deduplicated, resumable downloads | HF Xet returned wrong bytes for ~9% of files at 24 workers | small |
-| 8 | **Atomic tiered checkpoint commit** | large-scale training | +6.59% goodput from in-memory tiers (Google) | PyTorch can silently load a mix of two saves (#204632) | small |
-| 9 | **Canonical cache key across serving tiers** | prefix caching with offload (LMCache, Mooncake) | keeps cache hits that cut agent cost 41-80% | 10+ missing-key bugs in 5 months; CVEs; "mango" answered "apple" | small |
-| 10 | **Verified CubeVS (eBPF sandbox network)** | agent sandbox isolation and egress | policy updates in microseconds with flat maps | pooled TAP reuse leaked the next sandbox's traffic | ~3-5k lines (exists; prove it) |
-| 11 | **Executable tool-call format specs + conformance oracle** | tool-calling accuracy across providers | (correctness only) | vendor accuracy 76-87% vs 100%; ~58 of 84 recent vLLM tool bugs silent | small |
-| 12 | **COBOL decimal-semantics gate** | mainframe migration vendors | unlocks migrations (cost) | tests caught 0 of the planted rounding defects | small |
-
-**Quick wins (days, not projects):** veRL's default code scorer accepts 3 reward hacks; possible identical Python random state across E2B sandboxes after snapshot restore (untested).
+## Leads not yet checked (suggested by model reviews)
+- A model-checked protocol for small-message all-reduce and DeepEP low-latency buffers.
+- A verifier for asynchronous GPU pipelines on Hopper and Blackwell chips (mbarrier, TMA, WGMMA).
+- A memory-block manager for paged KV caches combined with state-space models.
+- Multi-LoRA slot ownership.
+- A buffer-reuse validator for AI compilers.
 
 ## Previous pick: microVM sandbox engine
 **A purpose-built microVM engine for RL environments and AI-agent sandboxes, with a small proven core.**
